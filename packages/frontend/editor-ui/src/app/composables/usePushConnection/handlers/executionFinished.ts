@@ -217,10 +217,17 @@ export async function fetchExecutionData(
 			return;
 		}
 
+		const workflowDocumentStore = useWorkflowDocumentStore(
+			createWorkflowDocumentId(executionResponse.workflowId),
+		);
+
 		return {
 			id: executionId,
 			workflowId: executionResponse.workflowId,
-			workflowData: workflowDocumentStore.getSnapshot(),
+			workflowData: {
+				...workflowDocumentStore.getSnapshot(),
+				pinData: workflowDocumentStore.getPinDataSnapshot(),
+			},
 			data: executionResponse.data,
 			status: executionResponse.status,
 			startedAt: workflowsStore.workflowExecutionData?.startedAt as Date,
