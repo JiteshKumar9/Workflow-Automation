@@ -284,7 +284,7 @@
     "jsdom": "23.0.1",
     "langchain": "catalog:",
     "@langchain/classic": "1.0.27",
-    "langsmith": "0.4.4",
+    "langsmith": "catalog:",
     "lodash": "catalog:",
     "mammoth": "1.11.0",
     "mime-types": "catalog:",
