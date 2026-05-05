@@ -27,8 +27,15 @@ import {
 	withTraceContextActor,
 } from './tracing-utils';
 import { createVerifyBuiltWorkflowTool } from './verify-built-workflow.tool';
+import {
+	renderHandoff,
+	type AvailableCredential,
+	type BuilderHandoffInput,
+	type HandoffRenderers,
+	type SubAgentHandoff,
+	type SubAgentOutcome,
+} from '../../agent/handoff';
 import { registerWithMastra } from '../../agent/register-with-mastra';
-import { buildSubAgentBriefing } from '../../agent/sub-agent-briefing';
 import { MAX_STEPS } from '../../constants/max-steps';
 import { TEMPERATURE } from '../../constants/model-settings';
 import type { Logger } from '../../logger';
@@ -52,7 +59,7 @@ import {
 import type { BuilderWorkspace } from '../../workspace/builder-sandbox-factory';
 import { readFileViaSandbox } from '../../workspace/sandbox-fs';
 import { getWorkspaceRoot } from '../../workspace/sandbox-setup';
-import { buildCredentialMap, type CredentialMap } from '../workflows/resolve-credentials';
+import { buildCredentialSnapshot, type CredentialMap } from '../workflows/resolve-credentials';
 import { createIdentityEnforcedSubmitWorkflowTool } from '../workflows/submit-workflow-identity';
 import {
 	type SubmitWorkflowAttempt,
@@ -67,6 +74,88 @@ interface BuilderMemoryBinding {
 function createBuilderResourceId(userId: string): string {
 	return `${userId}:workflow-builder`;
 }
+
+const DETACHED_BUILDER_REQUIREMENTS = `## Detached Task Contract
+
+You are running as a detached background task. Do not stop after a successful submit — verify the workflow works.
+
+### Completion criteria
+
+Your job is done when ONE of these is true:
+- the workflow is verified (ran successfully)
+- you are blocked after one repair attempt per unique failure
+
+Do NOT stop after a successful submit without verifying. Every trigger type is testable:
+manual / schedule via \`executions(action="run")\`; event-based triggers (form, webhook,
+chat, mcp, linear, github, slack, etc.) via \`verify-built-workflow\` with an \`inputData\`
+payload. The pin-data adapter injects it as the trigger node's output.
+
+### Submit discipline
+
+**Every file edit MUST be followed by submit-workflow before you do anything else.**
+The system tracks file hashes. If you edit the code and then call \`executions(action="run")\` or finish without re-submitting, your work is discarded. The sequence is always: edit → submit → then verify/run.
+
+### Verification
+
+- If submit-workflow returned mocked credentials, call \`verify-built-workflow\` with the workItemId.
+- Otherwise pick based on trigger type:
+  - **Manual / Schedule** — \`executions(action="run")\`.
+  - **Form Trigger** — \`verify-built-workflow\` with \`inputData\` as a flat field map, e.g. \`{name: "Alice", email: "a@b.c"}\`. Do NOT wrap in \`formFields\` — production Form Trigger emits fields directly on \`$json\`, and the adapter rejects wrapped payloads.
+  - **Webhook** — \`verify-built-workflow\` with \`inputData\` as the body payload, e.g. \`{event: "signup", userId: "..."}\`. Adapter wraps it under \`body\`; downstream expressions use \`$json.body.<field>\`.
+  - **Chat Trigger** — \`verify-built-workflow\` with \`{chatInput: "user message"}\`.
+  - **Other event triggers (Linear, GitHub, Slack, MCP, etc.)** — \`verify-built-workflow\` with \`inputData\` matching the trigger's expected payload shape.
+- If verify-built-workflow returns remediation with \`shouldEdit: false\`, stop editing and follow its guidance.
+- If verification fails with \`shouldEdit: true\`, make one batched code repair and re-submit. Never exceed the remaining repair budget in the remediation metadata.
+- If verification fails otherwise, call \`executions(action="debug")\`, fix the code, re-submit, and retry once.
+- If the same failure signature repeats, stop and explain the block.
+
+### Resource discovery
+
+Before writing code that uses external services, **resolve real resource IDs**:
+- Call \`nodes(action="explore-resources")\` for any parameter with searchListMethod (calendars, spreadsheets, channels, models, etc.)
+- Do NOT use "primary", "default", or any assumed identifier — look up the actual value
+- Call \`nodes(action="suggested")\` early if the workflow fits a known category (web_app, form_input, data_persistence, etc.) — the pattern hints prevent common mistakes
+- Check @builderHint annotations in node type definitions for critical configuration guidance
+
+### Publishing
+
+Do NOT call \`workflows(action="publish")\` for the main workflow. Publishing is the user's decision after testing. Your job ends at a successful submit. The only exception is sub-workflows in the compositional pattern — those must be published so the parent workflow can reference them.
+`;
+
+function renderBuilderTask(input: BuilderHandoffInput): string {
+	const lines: string[] = [input.goal];
+	if (input.sandboxMode) {
+		lines.push('', `[WORK ITEM ID: ${input.workItemId}]`);
+		if (input.workflowId) {
+			lines.push(
+				`[CONTEXT: Modifying existing workflow ${input.workflowId}. The current code is pre-loaded in ~/workspace/src/workflow.ts — read it first, then edit. Use workflowId "${input.workflowId}" when calling submit-workflow.]`,
+			);
+		}
+	} else if (input.workflowId) {
+		lines.push(
+			'',
+			`[CONTEXT: Modifying existing workflow ${input.workflowId}. Use workflowId "${input.workflowId}" when calling build-workflow.]`,
+		);
+	}
+	return lines.join('\n');
+}
+
+export const builderRenderers: HandoffRenderers<
+	Extract<SubAgentHandoff, { kind: 'build-workflow' }>
+> = {
+	buildTaskBlock: (h) => renderBuilderTask(h.input),
+	buildArtifacts: (h) => {
+		const creds = h.input.availableCredentials;
+		if (!creds || creds.length === 0) return undefined;
+		return {
+			availableCredentials: creds,
+			...(h.input.credentialsSnapshotAt
+				? { credentialsSnapshotAt: h.input.credentialsSnapshotAt }
+				: {}),
+		};
+	},
+	buildRequirements: (h) => (h.input.sandboxMode ? DETACHED_BUILDER_REQUIREMENTS : undefined),
+};
 
 export function buildWarmBuilderFollowUp(input: {
 	task: string;
@@ -300,52 +389,39 @@ async function buildOutcomeWithLatestVerification(
 	return await finalBuildOutcome(context, workItemId, outcome);
 }
 
-const DETACHED_BUILDER_REQUIREMENTS = `## Detached Task Contract
+/**
+ * Wrap a plain `WorkflowBuildOutcome` in the typed `SubAgentOutcome` envelope
+ * that `BackgroundTaskResult` and the planned-task scheduler consume. Keeps the
+ * helpers above operating on the plain shape for testability while ensuring
+ * the run-callback returns satisfy the envelope contract.
+ */
+function toBuilderSubAgentOutcome(
+	taskKey: string,
+	startTime: number,
+	result: { text: string; outcome: WorkflowBuildOutcome },
+): SubAgentOutcome {
+	return {
+		taskKey,
+		kind: 'build-workflow',
+		status: result.outcome.submitted ? 'completed' : 'failed',
+		resultText: result.text,
+		durationMs: Date.now() - startTime,
+		toolCallCount: 0,
+		toolErrorCount: 0,
+		payload: result.outcome,
+	};
+}
 
-You are running as a detached background task. Do not stop after a successful submit — verify the workflow works.
-
-### Completion criteria
-
-Your job is done when ONE of these is true:
-- the workflow is verified (ran successfully)
-- you are blocked after one repair attempt per unique failure
-
-Do NOT stop after a successful submit without verifying. Every trigger type is testable:
-manual / schedule via \`executions(action="run")\`; event-based triggers (form, webhook,
-chat, mcp, linear, github, slack, etc.) via \`verify-built-workflow\` with an \`inputData\`
-payload. The pin-data adapter injects it as the trigger node's output.
-
-### Submit discipline
-
-**Every file edit MUST be followed by submit-workflow before you do anything else.**
-The system tracks file hashes. If you edit the code and then call \`executions(action="run")\` or finish without re-submitting, your work is discarded. The sequence is always: edit → submit → then verify/run.
-
-### Verification
-
-- If submit-workflow returned mocked credentials, call \`verify-built-workflow\` with the workItemId.
-- Otherwise pick based on trigger type:
-  - **Manual / Schedule** — \`executions(action="run")\`.
-  - **Form Trigger** — \`verify-built-workflow\` with \`inputData\` as a flat field map, e.g. \`{name: "Alice", email: "a@b.c"}\`. Do NOT wrap in \`formFields\` — production Form Trigger emits fields directly on \`$json\`, and the adapter rejects wrapped payloads.
-  - **Webhook** — \`verify-built-workflow\` with \`inputData\` as the body payload, e.g. \`{event: "signup", userId: "..."}\`. Adapter wraps it under \`body\`; downstream expressions use \`$json.body.<field>\`.
-  - **Chat Trigger** — \`verify-built-workflow\` with \`{chatInput: "user message"}\`.
-  - **Other event triggers (Linear, GitHub, Slack, MCP, etc.)** — \`verify-built-workflow\` with \`inputData\` matching the trigger's expected payload shape.
-- If verify-built-workflow returns remediation with \`shouldEdit: false\`, stop editing and follow its guidance.
-- If verification fails with \`shouldEdit: true\`, make one batched code repair and re-submit. Never exceed the remaining repair budget in the remediation metadata.
-- If verification fails otherwise, call \`executions(action="debug")\`, fix the code, re-submit, and retry once.
-- If the same failure signature repeats, stop and explain the block.
-
-### Resource discovery
-
-Before writing code that uses external services, **resolve real resource IDs**:
-- Call \`nodes(action="explore-resources")\` for any parameter with searchListMethod (calendars, spreadsheets, channels, models, etc.)
-- Do NOT use "primary", "default", or any assumed identifier — look up the actual value
-- Call \`nodes(action="suggested")\` early if the workflow fits a known category (web_app, form_input, data_persistence, etc.) — the pattern hints prevent common mistakes
-- Check @builderHint annotations in node type definitions for critical configuration guidance
-
-### Publishing
-
-Do NOT call \`workflows(action="publish")\` for the main workflow. Publishing is the user's decision after testing. Your job ends at a successful submit. The only exception is sub-workflows in the compositional pattern — those must be published so the parent workflow can reference them.
-`;
+function toBuilderTaskResult(
+	taskKey: string,
+	startTime: number,
+	result: { text: string; outcome: WorkflowBuildOutcome },
+): BackgroundTaskResult {
+	return {
+		text: result.text,
+		outcome: toBuilderSubAgentOutcome(taskKey, startTime, result),
+	};
+}
 
 function hashContent(content: string | null): string {
 	return createHash('sha256')
@@ -584,6 +660,7 @@ export interface StartBuildWorkflowAgentInput {
 	taskId?: string;
 	agentId?: string;
 	plannedTaskId?: string;
+	handoff?: Extract<SubAgentHandoff, { kind: 'build-workflow' }>;
 }
 
 export interface StartedWorkflowBuildTask {
@@ -612,10 +689,22 @@ export async function startBuildWorkflowAgentTask(
 	let builderTools: ToolsInput;
 	let prompt = BUILDER_AGENT_PROMPT;
 	let credMap: CredentialMap | undefined;
+	let availableCredentials: AvailableCredential[] | undefined;
+
+	// Capture a credentials snapshot once per dispatch so the builder doesn't
+	// have to call `credentials(action="list")`. Available in both sandbox and
+	// tool mode whenever `domainContext` is present. The handoff carries the
+	// full list (duplicates of the same type preserved); `credMap` is kept as
+	// a type-keyed lookup for submit-workflow's fallback resolution.
+	if (domainContext) {
+		const snapshot = await buildCredentialSnapshot(domainContext.credentialService);
+		credMap = snapshot.map;
+		availableCredentials = snapshot.list;
+	}
+	const credentialsSnapshotAt =
+		availableCredentials && availableCredentials.length > 0 ? new Date().toISOString() : undefined;
 
 	if (useSandbox) {
-		credMap = await buildCredentialMap(domainContext.credentialService);
-
 		const toolNames = [
 			'nodes',
 			'workflows',
@@ -661,12 +750,14 @@ export async function startBuildWorkflowAgentTask(
 		: undefined;
 	const subAgentId = input.agentId ?? deterministicIds?.subAgentId ?? `agent-builder-${nanoid(6)}`;
 	const taskId = input.taskId ?? deterministicIds?.taskId ?? `build-${nanoid(8)}`;
+	const plannedHandoff = input.handoff;
 	const baseWorkItemId =
+		plannedHandoff?.input.workItemId ??
 		input.workItemId ??
 		deterministicIds?.workItemId ??
 		(input.workflowId ? `${context.runId}:default` : `wi_${nanoid(8)}`);
 
-	const { workflowId } = input;
+	const workflowId = plannedHandoff?.input.workflowId ?? input.workflowId;
 	const reusedBuilderSession =
 		useSandbox && workflowId
 			? context.builderSandboxSessionRegistry?.acquireByWorkflowId(context.threadId, workflowId)
@@ -680,41 +771,31 @@ export async function startBuildWorkflowAgentTask(
 		thread: builderThreadId,
 	};
 
-	// Build additional context based on sandbox mode and existing workflow
-	let additionalContext = '';
-	if (reusedBuilderSession && workflowId) {
-		additionalContext = '';
-	} else if (useSandbox && workflowId) {
-		additionalContext = `[CONTEXT: Modifying existing workflow ${workflowId}. The current code is pre-loaded in ~/workspace/src/workflow.ts — read it first, then edit. Use workflowId "${workflowId}" when calling submit-workflow.]\n\n[WORK ITEM ID: ${workItemId}]`;
-	} else if (useSandbox) {
-		additionalContext = `[WORK ITEM ID: ${workItemId}]`;
-	} else if (workflowId) {
-		additionalContext = `[CONTEXT: Modifying existing workflow ${workflowId}. Use workflowId "${workflowId}" when calling build-workflow.]`;
-	}
-
-	const runningTaskSummaries = context.getRunningTaskSummaries?.();
+	const builderInput: BuilderHandoffInput = {
+		...(plannedHandoff?.input ?? {}),
+		goal: plannedHandoff?.input.goal ?? input.task,
+		workflowId,
+		workItemId,
+		sandboxMode: useSandbox,
+		conversationContext: plannedHandoff?.input.conversationContext ?? input.conversationContext,
+		...(availableCredentials && availableCredentials.length > 0
+			? { availableCredentials, credentialsSnapshotAt }
+			: {}),
+	};
+	const handoff: Extract<SubAgentHandoff, { kind: 'build-workflow' }> = {
+		taskKey: plannedHandoff?.taskKey ?? `build:${workflowId ?? 'new'}`,
+		kind: 'build-workflow',
+		input: builderInput,
+	};
 	const briefing =
 		reusedBuilderSession && workflowId
 			? buildWarmBuilderFollowUp({
-					task: input.task,
-					conversationContext: input.conversationContext,
+					task: builderInput.goal,
+					conversationContext: builderInput.conversationContext,
 					workflowId,
 					workItemId,
 				})
-			: await buildSubAgentBriefing({
-					task: input.task,
-					conversationContext: input.conversationContext,
-					additionalContext: additionalContext || undefined,
-					requirements: useSandbox ? DETACHED_BUILDER_REQUIREMENTS : undefined,
-					iteration: context.iterationLog
-						? {
-								log: context.iterationLog,
-								threadId: context.threadId,
-								taskKey: `build:${workflowId ?? 'new'}`,
-							}
-						: undefined,
-					runningTasks: runningTaskSummaries,
-				});
+			: await renderHandoff(handoff, context, builderRenderers);
 	let traceContext: Awaited<ReturnType<typeof createDetachedSubAgentTracing>>;
 	try {
 		traceContext = await createDetachedSubAgentTracing(context, {
@@ -725,9 +806,9 @@ export async function startBuildWorkflowAgentTask(
 			plannedTaskId: input.plannedTaskId,
 			workItemId,
 			inputs: {
-				task: input.task,
-				workflowId: input.workflowId,
-				conversationContext: input.conversationContext,
+				task: builderInput.goal,
+				workflowId,
+				conversationContext: builderInput.conversationContext,
 			},
 		});
 	} catch (error) {
@@ -753,7 +834,7 @@ export async function startBuildWorkflowAgentTask(
 			dedupeKey: {
 				role: 'workflow-builder',
 				plannedTaskId: input.plannedTaskId,
-				workflowId: input.workflowId,
+				workflowId,
 			},
 			// When the orchestrator spawns a builder inside a checkpoint follow-up
 			// (e.g. to patch a runtime bug the verify exposed), tag the task so the
@@ -764,6 +845,7 @@ export async function startBuildWorkflowAgentTask(
 				context.isCheckpointFollowUp === true ? context.checkpointTaskId : undefined,
 			run: async (signal, drainCorrections, waitForCorrection): Promise<BackgroundTaskResult> =>
 				await withTraceContextActor(traceContext, async () => {
+					const startTime = Date.now();
 					let builderWs: BuilderWorkspace | undefined;
 					let activeBuilderSession: BuilderSandboxSession | undefined = reusedBuilderSession;
 					const submitAttempts = new Map<string, SubmitWorkflowAttempt>();
@@ -969,7 +1051,11 @@ export async function startBuildWorkflowAgentTask(
 										context.logger,
 										recovered.outcome.workflowId,
 									);
-									return await finalizeBuildResult(context, workItemId, recovered);
+									return toBuilderTaskResult(
+										handoff.taskKey,
+										startTime,
+										await finalizeBuildResult(context, workItemId, recovered),
+									);
 								}
 								throw error;
 							}
@@ -981,10 +1067,10 @@ export async function startBuildWorkflowAgentTask(
 							if (!mainWorkflowAttempt) {
 								const text =
 									'Error: workflow builder finished without submitting /src/workflow.ts.';
-								return {
+								return toBuilderTaskResult(handoff.taskKey, startTime, {
 									text,
 									outcome: buildOutcome(workItemId, context.runId, taskId, undefined, text),
-								};
+								});
 							}
 
 							if (!mainWorkflowAttempt.success) {
@@ -1002,13 +1088,17 @@ export async function startBuildWorkflowAgentTask(
 										context.logger,
 										recovered.outcome.workflowId,
 									);
-									return await finalizeBuildResult(context, workItemId, recovered);
+									return toBuilderTaskResult(
+										handoff.taskKey,
+										startTime,
+										await finalizeBuildResult(context, workItemId, recovered),
+									);
 								}
 
 								const errorText =
 									mainWorkflowAttempt.errors?.join(' ') ?? 'Unknown submit-workflow failure.';
 								const text = `Error: workflow builder stopped after a failed submit-workflow for /src/workflow.ts. ${errorText}`;
-								return {
+								return toBuilderTaskResult(handoff.taskKey, startTime, {
 									text,
 									outcome: buildOutcome(
 										workItemId,
@@ -1017,7 +1107,7 @@ export async function startBuildWorkflowAgentTask(
 										mainWorkflowAttempt,
 										text,
 									),
-								};
+								});
 							}
 
 							if (mainWorkflowAttempt.sourceHash !== currentMainWorkflowHash) {
@@ -1055,7 +1145,7 @@ export async function startBuildWorkflowAgentTask(
 											workItemId,
 											mainWorkflowPath,
 											mainWorkflowAttempt: refreshedAttempt,
-											lastRequestedChange: input.task,
+											lastRequestedChange: builderInput.goal,
 											finalText,
 											shouldUseBuilderMemory,
 										});
@@ -1066,10 +1156,10 @@ export async function startBuildWorkflowAgentTask(
 											refreshedAttempt,
 											finalText,
 										);
-										return {
+										return toBuilderTaskResult(handoff.taskKey, startTime, {
 											text: finalText,
 											outcome,
-										};
+										});
 									}
 
 									const resubmitErrors =
@@ -1094,11 +1184,15 @@ export async function startBuildWorkflowAgentTask(
 												context.logger,
 												recovered.outcome.workflowId,
 											);
-											return await finalizeBuildResult(context, workItemId, recovered);
+											return toBuilderTaskResult(
+												handoff.taskKey,
+												startTime,
+												await finalizeBuildResult(context, workItemId, recovered),
+											);
 										}
 									}
 									const text = `Error: auto-re-submit of edited /src/workflow.ts failed. ${resubmitErrors}`;
-									return {
+									return toBuilderTaskResult(handoff.taskKey, startTime, {
 										text,
 										outcome: buildOutcome(
 											workItemId,
@@ -1107,7 +1201,7 @@ export async function startBuildWorkflowAgentTask(
 											refreshedAttempt ?? undefined,
 											text,
 										),
-									};
+									});
 								}
 							}
 
@@ -1125,7 +1219,7 @@ export async function startBuildWorkflowAgentTask(
 								workItemId,
 								mainWorkflowPath,
 								mainWorkflowAttempt,
-								lastRequestedChange: input.task,
+								lastRequestedChange: builderInput.goal,
 								finalText,
 								shouldUseBuilderMemory,
 							});
@@ -1136,10 +1230,10 @@ export async function startBuildWorkflowAgentTask(
 								mainWorkflowAttempt,
 								finalText,
 							);
-							return {
+							return toBuilderTaskResult(handoff.taskKey, startTime, {
 								text: finalText,
 								outcome,
-							};
+							});
 						}
 
 						let fallbackMainWorkflowId: string | undefined;
@@ -1284,10 +1378,10 @@ export async function startBuildWorkflowAgentTask(
 			taskId,
 			kind: 'builder',
 			title: 'Building workflow',
-			subtitle: truncateLabel(input.task),
-			goal: input.task,
-			targetResource: input.workflowId
-				? { type: 'workflow' as const, id: input.workflowId }
+			subtitle: truncateLabel(builderInput.goal),
+			goal: builderInput.goal,
+			targetResource: workflowId
+				? { type: 'workflow' as const, id: workflowId }
 				: { type: 'workflow' as const },
 		},
 	});
