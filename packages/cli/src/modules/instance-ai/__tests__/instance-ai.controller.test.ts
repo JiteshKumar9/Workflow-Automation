@@ -115,6 +115,13 @@ describe('InstanceAiController', () => {
 	beforeEach(() => {
 		jest.clearAllMocks();
 		settingsService.isInstanceAiEnabled.mockReturnValue(true);
+		settingsService.isLocalGatewayDisabledForUser.mockResolvedValue(false);
+		instanceAiService.isGatewaySessionRotationDue.mockReturnValue(false);
+		instanceAiService.getGatewaySessionRotateAfter.mockReturnValue(null);
+	});
+
+	afterEach(() => {
+		jest.useRealTimers();
 	});
 
 	describe('chat', () => {
@@ -615,10 +622,32 @@ describe('InstanceAiController', () => {
 			settingsService.updateUserPreferences.mockResolvedValue(
 				mock<InstanceAiUserPreferencesResponse>(),
 			);
+			instanceAiService.revokeGatewaySession.mockReturnValue(false);
 
 			await controller.updateUserPreferences(req, res, payload);
 
 			expect(moduleRegistry.refreshModuleSettings).toHaveBeenCalledWith('instance-ai');
+		});
+
+		it('should revoke the user gateway session when local gateway is disabled', async () => {
+			const payload = mock<InstanceAiUserPreferencesUpdateRequest>({
+				localGatewayDisabled: true,
+			});
+			settingsService.updateUserPreferences.mockResolvedValue(
+				mock<InstanceAiUserPreferencesResponse>(),
+			);
+			instanceAiService.revokeGatewaySession.mockReturnValue(true);
+
+			await controller.updateUserPreferences(req, res, payload);
+
+			expect(instanceAiService.revokeGatewaySession).toHaveBeenCalledWith(USER_ID);
+			expect(push.sendToUsers).toHaveBeenCalledWith(
+				{
+					type: 'instanceAiGatewayStateChanged',
+					data: { connected: false, directory: null, hostIdentifier: null, toolCategories: [] },
+				},
+				[USER_ID],
+			);
 		});
 
 		it('should not refresh module settings when localGatewayDisabled is not in payload', async () => {
@@ -852,15 +881,23 @@ describe('InstanceAiController', () => {
 
 		it('should return token and command', async () => {
 			instanceAiService.generatePairingToken.mockReturnValue('pairing-token');
+			instanceAiService.getGatewayApiKeyExpiresAt.mockReturnValue(
+				new Date('2026-01-01T00:05:00.000Z'),
+			);
 			urlService.getInstanceBaseUrl.mockReturnValue('https://myinstance.n8n.cloud');
+			jest.useFakeTimers();
+			jest.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
 
 			const result = await controller.createGatewayLink(req);
 
 			expect(result).toEqual({
 				token: 'pairing-token',
 				command: 'npx @n8n/computer-use https://myinstance.n8n.cloud pairing-token',
+				expiresAt: '2026-01-01T00:05:00.000Z',
+				ttlSeconds: 300,
 			});
 			expect(instanceAiService.generatePairingToken).toHaveBeenCalledWith(USER_ID);
+			jest.useRealTimers();
 		});
 	});
 
@@ -901,7 +938,14 @@ describe('InstanceAiController', () => {
 
 		it('should return sessionKey when pairing token is consumed', async () => {
 			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
-			instanceAiService.consumePairingToken.mockReturnValue('new-session-key');
+			const calls: string[] = [];
+			instanceAiService.consumePairingToken.mockImplementation(() => {
+				calls.push('consume');
+				return 'new-session-key';
+			});
+			instanceAiService.initGateway.mockImplementation(() => {
+				calls.push('init');
+			});
 			const gatewayReq = makeGatewayReq('pairing-token', { rootPath: '/tmp' });
 
 			const result = await controller.gatewayInit(gatewayReq, res, {
@@ -911,6 +955,26 @@ describe('InstanceAiController', () => {
 			});
 
 			expect(result).toEqual({ ok: true, sessionKey: 'new-session-key' });
+			expect(calls).toEqual(['consume', 'init']);
+		});
+
+		it('should return rotated session key on reconnect past rotation age', async () => {
+			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+			instanceAiService.consumePairingToken.mockReturnValue(null);
+			instanceAiService.rotateSessionKeyIfNeeded.mockReturnValue('rotated-session-key');
+			const gatewayReq = makeGatewayReq('session-key', { rootPath: '/tmp' });
+
+			const result = await controller.gatewayInit(gatewayReq, res, {
+				rootPath: '/tmp',
+				tools: [],
+				toolCategories: [],
+			});
+
+			expect(result).toEqual({ ok: true, sessionKey: 'rotated-session-key' });
+			expect(instanceAiService.rotateSessionKeyIfNeeded).toHaveBeenCalledWith(
+				USER_ID,
+				'session-key',
+			);
 		});
 
 		it('should accept static env var key', async () => {
@@ -967,6 +1031,7 @@ describe('InstanceAiController', () => {
 				write: jest.fn(),
 				flush: jest.fn(),
 				once: jest.fn(),
+				end: jest.fn(),
 			};
 			return res as unknown as Parameters<typeof controller.gatewayEvents>[1];
 		};
@@ -976,7 +1041,7 @@ describe('InstanceAiController', () => {
 		});
 
 		it('should reject with ForbiddenError when the gateway has not been initialized', async () => {
-			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
 			instanceAiService.getLocalGateway.mockReturnValue(mock<LocalGateway>({ isConnected: false }));
 
 			await expect(
@@ -986,8 +1051,36 @@ describe('InstanceAiController', () => {
 			expect(instanceAiService.clearDisconnectTimer).not.toHaveBeenCalled();
 		});
 
-		it('should clear a pending disconnect timer when SSE reconnects while still connected', async () => {
+		it('should reject reconnects when the session key is due for rotation', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
+			instanceAiService.isGatewaySessionRotationDue.mockReturnValue(true);
+
+			await expect(
+				controller.gatewayEvents(makeGatewayReq('session-key'), makeFlushableRes()),
+			).rejects.toThrow(ForbiddenError);
+
+			expect(instanceAiService.getLocalGateway).not.toHaveBeenCalled();
+			expect(instanceAiService.clearDisconnectTimer).not.toHaveBeenCalled();
+		});
+
+		it('should reject pairing tokens for the event stream', async () => {
 			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(undefined);
+			const gateway = mock<LocalGateway>({ isConnected: true });
+			gateway.onRequest.mockReturnValue(() => {});
+			gateway.onDisconnect.mockReturnValue(() => {});
+			instanceAiService.getLocalGateway.mockReturnValue(gateway);
+
+			await expect(
+				controller.gatewayEvents(makeGatewayReq('pairing-token'), makeFlushableRes()),
+			).rejects.toThrow(ForbiddenError);
+
+			expect(instanceAiService.getUserIdForApiKey).not.toHaveBeenCalled();
+			expect(instanceAiService.getLocalGateway).not.toHaveBeenCalled();
+		});
+
+		it('should clear a pending disconnect timer when SSE reconnects while still connected', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
 			const gateway = mock<LocalGateway>({ isConnected: true });
 			gateway.onRequest.mockReturnValue(() => {});
 			instanceAiService.getLocalGateway.mockReturnValue(gateway);
@@ -995,6 +1088,73 @@ describe('InstanceAiController', () => {
 			await controller.gatewayEvents(makeGatewayReq('session-key'), makeFlushableRes());
 
 			expect(instanceAiService.clearDisconnectTimer).toHaveBeenCalledWith(USER_ID);
+		});
+
+		it('should close SSE at session rotation and send a disconnected push if reconnect grace expires', async () => {
+			jest.useFakeTimers();
+			jest.setSystemTime(new Date('2026-01-01T00:00:00.000Z'));
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
+			instanceAiService.getGatewaySessionRotateAfter.mockReturnValue(
+				new Date('2026-01-01T00:00:01.000Z'),
+			);
+			const gateway = mock<LocalGateway>({ isConnected: true });
+			gateway.onRequest.mockReturnValue(() => {});
+			gateway.onDisconnect.mockReturnValue(() => {});
+			instanceAiService.getLocalGateway.mockReturnValue(gateway);
+			let finishHandler: (() => void) | undefined;
+			const flushableRes = makeFlushableRes();
+			const resMock = flushableRes as unknown as { end: jest.Mock; once: jest.Mock };
+			resMock.once.mockImplementation((event: string, handler: () => void) => {
+				if (event === 'finish') finishHandler = handler;
+				return flushableRes;
+			});
+
+			await controller.gatewayEvents(makeGatewayReq('session-key'), flushableRes);
+			jest.advanceTimersByTime(1000);
+
+			expect(resMock.end).toHaveBeenCalled();
+			finishHandler?.();
+			expect(instanceAiService.startDisconnectTimer).toHaveBeenCalledWith(
+				USER_ID,
+				expect.any(Function),
+			);
+			expect(push.sendToUsers).not.toHaveBeenCalled();
+
+			const onDisconnect = instanceAiService.startDisconnectTimer.mock.calls[0]?.[1];
+			onDisconnect?.();
+			expect(push.sendToUsers).toHaveBeenCalledWith(
+				{
+					type: 'instanceAiGatewayStateChanged',
+					data: {
+						connected: false,
+						directory: null,
+						hostIdentifier: null,
+						toolCategories: [],
+					},
+				},
+				[USER_ID],
+			);
+		});
+
+		it('should not start a disconnect timer when a stale session SSE closes', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValueOnce(USER_ID);
+			instanceAiService.getUserIdForApiKey.mockReturnValueOnce(undefined);
+			const gateway = mock<LocalGateway>({ isConnected: true });
+			gateway.onRequest.mockReturnValue(() => {});
+			gateway.onDisconnect.mockReturnValue(() => {});
+			instanceAiService.getLocalGateway.mockReturnValue(gateway);
+			let finishHandler: (() => void) | undefined;
+			const flushableRes = makeFlushableRes();
+			const resMock = flushableRes as unknown as { once: jest.Mock };
+			resMock.once.mockImplementation((event: string, handler: () => void) => {
+				if (event === 'finish') finishHandler = handler;
+				return flushableRes;
+			});
+
+			await controller.gatewayEvents(makeGatewayReq('stale-session-key'), flushableRes);
+			finishHandler?.();
+
+			expect(instanceAiService.startDisconnectTimer).not.toHaveBeenCalled();
 		});
 	});
 
@@ -1006,12 +1166,12 @@ describe('InstanceAiController', () => {
 			expect(scopeOf('gatewayResponse')).toBeUndefined();
 		});
 
-		it('should resolve gateway request', () => {
-			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+		it('should resolve gateway request', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
 			instanceAiService.resolveGatewayRequest.mockReturnValue(true);
 			const gatewayReq = makeGatewayReq('session-key', { result: { content: [] } });
 
-			const result = controller.gatewayResponse(gatewayReq, res, 'req-1', {
+			const result = await controller.gatewayResponse(gatewayReq, res, 'req-1', {
 				result: { content: [] },
 			});
 
@@ -1024,14 +1184,40 @@ describe('InstanceAiController', () => {
 			);
 		});
 
-		it('should throw NotFoundError when request not found', () => {
-			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+		it('should throw NotFoundError when request not found', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
 			instanceAiService.resolveGatewayRequest.mockReturnValue(false);
 			const gatewayReq = makeGatewayReq('session-key', { result: { content: [] } });
 
-			expect(() =>
+			await expect(
 				controller.gatewayResponse(gatewayReq, res, 'req-1', { result: { content: [] } }),
-			).toThrow(NotFoundError);
+			).rejects.toThrow(NotFoundError);
+		});
+
+		it('should reject responses when the gateway is disabled', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
+			settingsService.isLocalGatewayDisabledForUser.mockResolvedValue(true);
+			const gatewayReq = makeGatewayReq('session-key', { result: { content: [] } });
+
+			await expect(
+				controller.gatewayResponse(gatewayReq, res, 'req-1', { result: { content: [] } }),
+			).rejects.toThrow(ForbiddenError);
+
+			expect(instanceAiService.resolveGatewayRequest).not.toHaveBeenCalled();
+		});
+
+		it('should reject pairing tokens for gateway responses', async () => {
+			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(undefined);
+			instanceAiService.resolveGatewayRequest.mockReturnValue(true);
+			const gatewayReq = makeGatewayReq('pairing-token', { result: { content: [] } });
+
+			await expect(
+				controller.gatewayResponse(gatewayReq, res, 'req-1', { result: { content: [] } }),
+			).rejects.toThrow(ForbiddenError);
+
+			expect(instanceAiService.getUserIdForApiKey).not.toHaveBeenCalled();
+			expect(instanceAiService.resolveGatewayRequest).not.toHaveBeenCalled();
 		});
 	});
 
@@ -1040,13 +1226,13 @@ describe('InstanceAiController', () => {
 			expect(scopeOf('gatewayDisconnect')).toBeUndefined();
 		});
 
-		it('should disconnect gateway and send push notification', () => {
-			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+		it('should disconnect gateway and send push notification', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
 			const gatewayReq = {
 				headers: { 'x-gateway-key': 'session-key' },
 			} as unknown as Request;
 
-			const result = controller.gatewayDisconnect(gatewayReq);
+			const result = await controller.gatewayDisconnect(gatewayReq);
 
 			expect(result).toEqual({ ok: true });
 			expect(instanceAiService.clearDisconnectTimer).toHaveBeenCalledWith(USER_ID);
@@ -1059,6 +1245,33 @@ describe('InstanceAiController', () => {
 				},
 				[USER_ID],
 			);
+		});
+
+		it('should reject disconnect when the gateway is disabled', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
+			settingsService.isLocalGatewayDisabledForUser.mockResolvedValue(true);
+			const gatewayReq = {
+				headers: { 'x-gateway-key': 'session-key' },
+			} as unknown as Request;
+
+			await expect(controller.gatewayDisconnect(gatewayReq)).rejects.toThrow(ForbiddenError);
+
+			expect(instanceAiService.disconnectGateway).not.toHaveBeenCalled();
+			expect(instanceAiService.clearActiveSessionKey).not.toHaveBeenCalled();
+		});
+
+		it('should reject pairing tokens for gateway disconnect', async () => {
+			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(undefined);
+			const gatewayReq = {
+				headers: { 'x-gateway-key': 'pairing-token' },
+			} as unknown as Request;
+
+			await expect(controller.gatewayDisconnect(gatewayReq)).rejects.toThrow(ForbiddenError);
+
+			expect(instanceAiService.getUserIdForApiKey).not.toHaveBeenCalled();
+			expect(instanceAiService.disconnectGateway).not.toHaveBeenCalled();
+			expect(instanceAiService.clearActiveSessionKey).not.toHaveBeenCalled();
 		});
 	});
 
@@ -1098,18 +1311,18 @@ describe('InstanceAiController', () => {
 	});
 
 	describe('getGatewayKeyHeader', () => {
-		it('should extract first element from array header', () => {
-			instanceAiService.getUserIdForApiKey.mockReturnValue(USER_ID);
+		it('should extract first element from array header', async () => {
+			instanceAiService.getUserIdForSessionKey.mockReturnValue(USER_ID);
 			instanceAiService.resolveGatewayRequest.mockReturnValue(true);
 			const gatewayReq = {
 				headers: { 'x-gateway-key': ['key1', 'key2'] },
 				body: { result: { content: [] } },
 			} as unknown as Request;
 
-			controller.gatewayResponse(gatewayReq, res, 'req-1', { result: { content: [] } });
+			await controller.gatewayResponse(gatewayReq, res, 'req-1', { result: { content: [] } });
 
-			// validateGatewayApiKey receives 'key1' (the first element)
-			expect(instanceAiService.getUserIdForApiKey).toHaveBeenCalledWith('key1');
+			// validateGatewaySessionKey receives 'key1' (the first element)
+			expect(instanceAiService.getUserIdForSessionKey).toHaveBeenCalledWith('key1');
 		});
 	});
 });

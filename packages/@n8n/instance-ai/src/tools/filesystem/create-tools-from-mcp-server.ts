@@ -12,7 +12,14 @@ import { z } from 'zod';
 import { convertJsonSchemaToZod } from 'zod-from-json-schema-v3';
 import type { JSONSchema } from 'zod-from-json-schema-v3';
 
+import {
+	addSafeMcpTools,
+	createClaimedToolNames,
+	type McpToolNameValidationError,
+} from '../../agent/mcp-tool-name-validation';
 import { sanitizeMcpToolSchemas } from '../../agent/sanitize-mcp-schemas';
+import type { McpSchemaSanitizationError } from '../../agent/sanitize-mcp-schemas';
+import type { Logger } from '../../logger';
 import type { LocalMcpServer } from '../../types';
 
 // ---------------------------------------------------------------------------
@@ -77,6 +84,31 @@ function tryParseGatewayConfirmationRequired(
 // Factory
 // ---------------------------------------------------------------------------
 
+function warnSkippedLocalMcpSchema(logger: Logger | undefined) {
+	return (error: McpSchemaSanitizationError) => {
+		logger?.warn('Skipped local gateway MCP tool with unsupported schema', {
+			toolName: error.details.toolName,
+			source: 'local gateway MCP',
+			path: error.details.path,
+			depth: error.details.depth,
+			maxDepth: error.details.maxDepth,
+			limitType: error.details.limitType,
+			limit: error.details.limit,
+			reason: error.message,
+		});
+	};
+}
+
+function warnSkippedLocalMcpTool(logger: Logger | undefined) {
+	return (error: McpToolNameValidationError) => {
+		logger?.warn('Skipped local gateway MCP tool with unsafe name', {
+			toolName: error.toolName,
+			source: error.source,
+			reason: error.message,
+		});
+	};
+}
+
 /**
  * Build Mastra tools dynamically from the MCP tools advertised by a connected
  * local MCP server (e.g. the computer-use daemon).
@@ -94,7 +126,7 @@ function tryParseGatewayConfirmationRequired(
  * The `toModelOutput` callback converts MCP content blocks (text and image)
  * into the AI SDK's multimodal format so the LLM receives images.
  */
-export function createToolsFromLocalMcpServer(server: LocalMcpServer): ToolsInput {
+export function createToolsFromLocalMcpServer(server: LocalMcpServer, logger?: Logger): ToolsInput {
 	const tools: ToolsInput = {};
 
 	for (const mcpTool of server.getAvailableTools()) {
@@ -208,5 +240,14 @@ export function createToolsFromLocalMcpServer(server: LocalMcpServer): ToolsInpu
 		tools[toolName] = tool;
 	}
 
-	return sanitizeMcpToolSchemas(tools);
+	const sanitizedTools = sanitizeMcpToolSchemas(tools, {
+		onError: warnSkippedLocalMcpSchema(logger),
+	});
+	const safeTools: ToolsInput = {};
+	addSafeMcpTools(safeTools, sanitizedTools, {
+		source: 'local gateway MCP',
+		claimedToolNames: createClaimedToolNames([]),
+		warn: warnSkippedLocalMcpTool(logger),
+	});
+	return safeTools;
 }

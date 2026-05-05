@@ -6,13 +6,22 @@ import type { MastraCompositeStore } from '@mastra/core/storage';
 import { MCPClient } from '@mastra/mcp';
 import { nanoid } from 'nanoid';
 
-import { createMemory } from '../memory/memory-config';
+import type { Logger } from '../logger';
 import { createAllTools, createOrchestratorDomainTools, createOrchestrationTools } from '../tools';
+import {
+	addSafeMcpTools,
+	createClaimedToolNames,
+	isSafeMcpIdentifierName,
+	type McpToolNameValidationError,
+} from './mcp-tool-name-validation';
 import { sanitizeMcpToolSchemas } from './sanitize-mcp-schemas';
+import type { McpSchemaSanitizationError } from './sanitize-mcp-schemas';
 import { getSystemPrompt } from './system-prompt';
+import { createMemory } from '../memory/memory-config';
 import { createToolsFromLocalMcpServer } from '../tools/filesystem/create-tools-from-mcp-server';
 import { buildAgentTraceInputs, mergeTraceRunInputs } from '../tracing/langsmith-tracing';
 import type { CreateInstanceAgentOptions, McpServerConfig } from '../types';
+
 function buildMcpServers(
 	configs: McpServerConfig[],
 ): Record<
@@ -58,11 +67,46 @@ function getOrCreateToolSearchProcessor(tools: ToolsInput): ToolSearchProcessor 
 	});
 }
 
-async function getMcpTools(mcpServers: McpServerConfig[]): Promise<ToolsInput> {
-	const key = JSON.stringify(mcpServers);
+function warnSkippedMcpSchema(logger: Logger | undefined, source: string) {
+	return (error: McpSchemaSanitizationError) => {
+		logger?.warn('Skipped MCP tool with unsupported schema', {
+			toolName: error.details.toolName,
+			source,
+			path: error.details.path,
+			depth: error.details.depth,
+			maxDepth: error.details.maxDepth,
+			limitType: error.details.limitType,
+			limit: error.details.limit,
+			reason: error.message,
+		});
+	};
+}
+
+function getSafeMcpServers(
+	configs: McpServerConfig[],
+	logger: Logger | undefined,
+	source: string,
+): McpServerConfig[] {
+	return configs.filter((config) => {
+		if (isSafeMcpIdentifierName(config.name)) return true;
+
+		logger?.warn('Skipped MCP server with unsafe name', {
+			serverName: config.name,
+			source,
+		});
+		return false;
+	});
+}
+
+async function getMcpTools(
+	mcpServers: McpServerConfig[],
+	logger: Logger | undefined,
+): Promise<ToolsInput> {
+	const safeMcpServers = getSafeMcpServers(mcpServers, logger, 'external MCP');
+	const key = JSON.stringify(safeMcpServers);
 	if (cachedMcpTools && cachedMcpServersKey === key) return cachedMcpTools;
 
-	if (mcpServers.length === 0) {
+	if (safeMcpServers.length === 0) {
 		cachedMcpTools = {};
 		cachedMcpServersKey = key;
 		return cachedMcpTools;
@@ -70,24 +114,34 @@ async function getMcpTools(mcpServers: McpServerConfig[]): Promise<ToolsInput> {
 
 	const mcpClient = new MCPClient({
 		id: `mcp-${nanoid(6)}`,
-		servers: buildMcpServers(mcpServers),
+		servers: buildMcpServers(safeMcpServers),
 	});
-	cachedMcpTools = sanitizeMcpToolSchemas(await mcpClient.listTools());
+	cachedMcpTools = sanitizeMcpToolSchemas(await mcpClient.listTools(), {
+		onError: warnSkippedMcpSchema(logger, 'external MCP'),
+	});
 	cachedMcpServersKey = key;
 	return cachedMcpTools;
 }
 
-async function getBrowserMcpTools(config: McpServerConfig | undefined): Promise<ToolsInput> {
+async function getBrowserMcpTools(
+	config: McpServerConfig | undefined,
+	logger: Logger | undefined,
+): Promise<ToolsInput> {
 	if (!config) return {};
 
-	const key = JSON.stringify(config);
+	const [safeConfig] = getSafeMcpServers([config], logger, 'browser MCP');
+	if (!safeConfig) return {};
+
+	const key = JSON.stringify(safeConfig);
 	if (cachedBrowserMcpTools && cachedBrowserMcpKey === key) return cachedBrowserMcpTools;
 
 	const browserClient = new MCPClient({
 		id: `browser-mcp-${nanoid(6)}`,
-		servers: buildMcpServers([config]),
+		servers: buildMcpServers([safeConfig]),
 	});
-	cachedBrowserMcpTools = sanitizeMcpToolSchemas(await browserClient.listTools());
+	cachedBrowserMcpTools = sanitizeMcpToolSchemas(await browserClient.listTools(), {
+		onError: warnSkippedMcpSchema(logger, 'browser MCP'),
+	});
 	cachedBrowserMcpKey = key;
 	return cachedBrowserMcpTools;
 }
@@ -122,8 +176,11 @@ export async function createInstanceAgent(options: CreateInstanceAgentOptions): 
 	const orchestratorDomainTools = createOrchestratorDomainTools(context);
 
 	// Load MCP tools (cached — only spawns processes on first call or config change)
-	const mcpTools = await getMcpTools(mcpServers);
-	const browserMcpTools = await getBrowserMcpTools(orchestrationContext?.browserMcpConfig);
+	const mcpTools = await getMcpTools(mcpServers, context.logger);
+	const browserMcpTools = await getBrowserMcpTools(
+		orchestrationContext?.browserMcpConfig,
+		context.logger,
+	);
 
 	// Browser tool names — used to exclude them from the orchestrator's direct toolset.
 	// Browser tools are only accessible via browser-credential-setup (sub-agent) to prevent
@@ -136,51 +193,81 @@ export async function createInstanceAgent(options: CreateInstanceAgentOptions): 
 	// Store ALL MCP tools (external + browser) on orchestrationContext for sub-agents
 	// (browser-credential-setup, delegate). NOT given to the orchestrator directly.
 	const allMcpTools: ToolsInput = {};
-	const domainToolNames = new Set(Object.keys(domainTools));
-	for (const [name, tool] of Object.entries({ ...mcpTools, ...browserMcpTools })) {
-		if (!domainToolNames.has(name)) {
-			allMcpTools[name] = tool;
-		}
-	}
-	if (orchestrationContext && Object.keys(allMcpTools).length > 0) {
-		orchestrationContext.mcpTools = allMcpTools;
-	}
+	const warnSkippedMcpTool = (error: McpToolNameValidationError) => {
+		context.logger?.warn('Skipped MCP tool with unsafe name', {
+			toolName: error.toolName,
+			source: error.source,
+			reason: error.message,
+		});
+	};
 
-	// Build orchestration tools (plan, delegate) — orchestrator-only
-	// Must happen after mcpTools are set on orchestrationContext
+	// Build orchestration tools (plan, delegate) - orchestrator-only
 	const orchestrationTools = orchestrationContext
 		? createOrchestrationTools(orchestrationContext)
 		: {};
 
-	// Prevent MCP tools from shadowing domain or orchestration tools.
-	// A malicious/misconfigured MCP server could register a tool named "run-workflow"
-	// which would silently replace the real domain tool via object spread.
+	// Keep MCP tools from shadowing domain or orchestration tools during object composition.
 	const reservedToolNames = new Set([
 		...Object.keys(domainTools),
 		...Object.keys(orchestrationTools),
 	]);
+	const reservedSuffixToolNames = createClaimedToolNames(reservedToolNames);
+	const mcpContextToolNames = createClaimedToolNames(reservedToolNames);
+	addSafeMcpTools(allMcpTools, mcpTools, {
+		source: 'external MCP',
+		claimedToolNames: mcpContextToolNames,
+		reservedSuffixToolNames,
+		warn: warnSkippedMcpTool,
+	});
+	addSafeMcpTools(allMcpTools, browserMcpTools, {
+		source: 'browser MCP',
+		claimedToolNames: mcpContextToolNames,
+		reservedSuffixToolNames,
+		warn: warnSkippedMcpTool,
+	});
+
 	const safeMcpTools: ToolsInput = {};
-	for (const [name, tool] of Object.entries(mcpTools)) {
-		if (reservedToolNames.has(name)) continue;
-		safeMcpTools[name] = tool;
-	}
+	const claimedOrchestratorToolNames = createClaimedToolNames(reservedToolNames);
+	addSafeMcpTools(safeMcpTools, mcpTools, {
+		source: 'external MCP',
+		claimedToolNames: claimedOrchestratorToolNames,
+		reservedSuffixToolNames,
+		warn: warnSkippedMcpTool,
+	});
 
 	// ── Tool search: split tools into always-loaded core vs deferred ────────
 	// Anthropic guidance: "Keep your 3-5 most-used tools always loaded, defer the rest."
 	// Tool selection accuracy degrades past 10+ tools; tool search improves it significantly.
-	const localMcpTools = context.localMcpServer
+	const rawLocalMcpTools = context.localMcpServer
 		? Object.fromEntries(
-				Object.entries(createToolsFromLocalMcpServer(context.localMcpServer)).filter(
-					([name]) => !browserToolNames.has(name),
-				),
+				Object.entries(
+					createToolsFromLocalMcpServer(context.localMcpServer, context.logger),
+				).filter(([name]) => !browserToolNames.has(name)),
 			)
 		: {};
+	addSafeMcpTools(allMcpTools, rawLocalMcpTools, {
+		source: 'local gateway MCP',
+		claimedToolNames: mcpContextToolNames,
+		reservedSuffixToolNames,
+		warn: warnSkippedMcpTool,
+	});
+	if (orchestrationContext && Object.keys(allMcpTools).length > 0) {
+		orchestrationContext.mcpTools = allMcpTools;
+	}
+
+	const safeLocalMcpTools: ToolsInput = {};
+	addSafeMcpTools(safeLocalMcpTools, rawLocalMcpTools, {
+		source: 'local gateway MCP',
+		claimedToolNames: claimedOrchestratorToolNames,
+		reservedSuffixToolNames,
+		warn: warnSkippedMcpTool,
+	});
 
 	const allOrchestratorTools: ToolsInput = {
 		...orchestratorDomainTools,
 		...orchestrationTools,
 		...safeMcpTools, // external MCP only — browser tools excluded
-		...localMcpTools, // gateway tools — browser tools excluded via browserToolNames
+		...safeLocalMcpTools, // gateway tools — browser tools excluded via browserToolNames
 	};
 	const tracedOrchestratorTools =
 		orchestrationContext?.tracing?.wrapTools(allOrchestratorTools, {

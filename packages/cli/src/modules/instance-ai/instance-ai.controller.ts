@@ -53,6 +53,7 @@ import { UrlService } from '@/services/url.service';
 type FlushableResponse = Response & { flush?: () => void };
 
 const KEEP_ALIVE_INTERVAL_MS = 15_000;
+const ENV_GATEWAY_USER_ID = 'env-gateway';
 
 @RestController('/instance-ai')
 export class InstanceAiController {
@@ -471,6 +472,18 @@ export class InstanceAiController {
 		if (payload.localGatewayDisabled !== undefined) {
 			await this.moduleRegistry.refreshModuleSettings('instance-ai');
 		}
+		if (
+			payload.localGatewayDisabled === true &&
+			this.instanceAiService.revokeGatewaySession(req.user.id)
+		) {
+			this.push.sendToUsers(
+				{
+					type: 'instanceAiGatewayStateChanged',
+					data: { connected: false, directory: null, hostIdentifier: null, toolCategories: [] },
+				},
+				[req.user.id],
+			);
+		}
 		return result;
 	}
 
@@ -627,13 +640,26 @@ export class InstanceAiController {
 		const token = this.instanceAiService.generatePairingToken(req.user.id);
 		const baseUrl = this.urlService.getInstanceBaseUrl();
 		const command = `npx @n8n/computer-use ${baseUrl} ${token}`;
-		return { token, command };
+		const expiresAt = this.instanceAiService.getGatewayApiKeyExpiresAt(req.user.id, token);
+		const ttlSeconds = expiresAt
+			? Math.max(0, Math.ceil((expiresAt.getTime() - Date.now()) / 1000))
+			: null;
+		return { token, command, expiresAt: expiresAt?.toISOString() ?? null, ttlSeconds };
 	}
 
 	@Get('/gateway/events', { usesTemplates: true, skipAuth: true })
 	async gatewayEvents(req: Request, res: FlushableResponse) {
-		const userId = this.validateGatewayApiKey(this.getGatewayKeyHeader(req));
+		const key = this.getGatewayKeyHeader(req);
+		const userId = this.validateGatewaySessionKey(key);
 		await this.assertGatewayEnabled(userId);
+
+		if (
+			key &&
+			userId !== ENV_GATEWAY_USER_ID &&
+			this.instanceAiService.isGatewaySessionRotationDue(userId, key)
+		) {
+			throw new ForbiddenError('Local gateway session requires rotation');
+		}
 
 		const gateway = this.instanceAiService.getLocalGateway(userId);
 
@@ -668,6 +694,18 @@ export class InstanceAiController {
 			res.write(': ping\n\n');
 			res.flush?.();
 		}, KEEP_ALIVE_INTERVAL_MS);
+		const sessionRotateAfter =
+			key && userId !== ENV_GATEWAY_USER_ID
+				? this.instanceAiService.getGatewaySessionRotateAfter(userId, key)
+				: null;
+		const sessionRotationTimer = sessionRotateAfter
+			? setTimeout(
+					() => {
+						res.end();
+					},
+					Math.max(0, sessionRotateAfter.getTime() - Date.now()),
+				)
+			: null;
 
 		let cleanedUp = false;
 		const cleanup = () => {
@@ -676,6 +714,12 @@ export class InstanceAiController {
 			unsubscribeRequest();
 			unsubscribeDisconnect();
 			clearInterval(keepAlive);
+			if (sessionRotationTimer) clearTimeout(sessionRotationTimer);
+			const shouldStartDisconnectTimer =
+				userId === ENV_GATEWAY_USER_ID ||
+				(key !== undefined && this.instanceAiService.getUserIdForApiKey(key) === userId);
+			if (!shouldStartDisconnectTimer) return;
+
 			this.instanceAiService.startDisconnectTimer(userId, () => {
 				this.push.sendToUsers(
 					{
@@ -701,6 +745,14 @@ export class InstanceAiController {
 		const userId = this.validateGatewayApiKey(key);
 		await this.assertGatewayEnabled(userId);
 
+		// Upgrade or rotate the key before initializing so replacing a session
+		// disconnects any prior transport before the fresh daemon attaches.
+		const sessionKey =
+			key && userId !== ENV_GATEWAY_USER_ID
+				? (this.instanceAiService.consumePairingToken(userId, key) ??
+					this.instanceAiService.rotateSessionKeyIfNeeded(userId, key))
+				: null;
+
 		this.instanceAiService.initGateway(userId, payload);
 
 		this.push.sendToUsers(
@@ -716,8 +768,6 @@ export class InstanceAiController {
 			[userId],
 		);
 
-		// Try to consume a pairing token and upgrade to a session key
-		const sessionKey = key ? this.instanceAiService.consumePairingToken(userId, key) : null;
 		if (sessionKey) {
 			return { ok: true, sessionKey };
 		}
@@ -725,8 +775,9 @@ export class InstanceAiController {
 	}
 
 	@Post('/gateway/disconnect', { skipAuth: true })
-	gatewayDisconnect(req: Request) {
-		const userId = this.validateGatewayApiKey(this.getGatewayKeyHeader(req));
+	async gatewayDisconnect(req: Request) {
+		const userId = this.validateGatewaySessionKey(this.getGatewayKeyHeader(req));
+		await this.assertGatewayEnabled(userId);
 
 		this.instanceAiService.clearDisconnectTimer(userId);
 		this.instanceAiService.disconnectGateway(userId);
@@ -742,13 +793,14 @@ export class InstanceAiController {
 	}
 
 	@Post('/gateway/response/:requestId', { skipAuth: true })
-	gatewayResponse(
+	async gatewayResponse(
 		req: Request,
 		_res: Response,
 		@Param('requestId') requestId: string,
 		@Body payload: InstanceAiFilesystemResponseDto,
 	) {
-		const userId = this.validateGatewayApiKey(this.getGatewayKeyHeader(req));
+		const userId = this.validateGatewaySessionKey(this.getGatewayKeyHeader(req));
+		await this.assertGatewayEnabled(userId);
 
 		const resolved = this.instanceAiService.resolveGatewayRequest(
 			userId,
@@ -831,11 +883,27 @@ export class InstanceAiController {
 	}
 
 	/**
-	 * Validate the gateway API key from query param or header.
-	 * Accepts: static env var key, one-time pairing token (init only), or active session key.
+	 * Validate the gateway init key from header.
+	 * Accepts: static env var key, one-time pairing token, or active session key.
 	 * Returns the userId associated with the key.
 	 */
 	private validateGatewayApiKey(key: string | undefined): string {
+		return this.validateGatewayKey(key, { allowPairingToken: true });
+	}
+
+	/**
+	 * Validate the gateway session key from header.
+	 * Accepts: static env var key or active session key.
+	 * Returns the userId associated with the key.
+	 */
+	private validateGatewaySessionKey(key: string | undefined): string {
+		return this.validateGatewayKey(key, { allowPairingToken: false });
+	}
+
+	private validateGatewayKey(
+		key: string | undefined,
+		options: { allowPairingToken: boolean },
+	): string {
 		if (!key) {
 			throw new ForbiddenError('Missing API key');
 		}
@@ -845,12 +913,13 @@ export class InstanceAiController {
 		if (this.gatewayApiKey) {
 			const expected = Buffer.from(this.gatewayApiKey);
 			if (expected.length === actual.length && timingSafeEqual(expected, actual)) {
-				return 'env-gateway';
+				return ENV_GATEWAY_USER_ID;
 			}
 		}
 
-		// Check per-user pairing token or session key via reverse lookup
-		const userId = this.instanceAiService.getUserIdForApiKey(key);
+		const userId = options.allowPairingToken
+			? this.instanceAiService.getUserIdForApiKey(key)
+			: this.instanceAiService.getUserIdForSessionKey(key);
 		if (userId) return userId;
 
 		throw new ForbiddenError('Invalid API key');

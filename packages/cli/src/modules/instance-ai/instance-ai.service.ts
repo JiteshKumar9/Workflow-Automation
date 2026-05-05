@@ -1159,8 +1159,16 @@ export class InstanceAiService {
 		return this.gatewayRegistry.getUserIdForApiKey(key);
 	}
 
+	getUserIdForSessionKey(key: string): string | undefined {
+		return this.gatewayRegistry.getUserIdForSessionKey(key);
+	}
+
 	generatePairingToken(userId: string): string {
 		return this.gatewayRegistry.generatePairingToken(userId);
+	}
+
+	getGatewayApiKeyExpiresAt(userId: string, key: string): Date | null {
+		return this.gatewayRegistry.getApiKeyExpiresAt(userId, key);
 	}
 
 	getPairingToken(userId: string): string | null {
@@ -1175,8 +1183,24 @@ export class InstanceAiService {
 		return this.gatewayRegistry.getActiveSessionKey(userId);
 	}
 
+	rotateSessionKeyIfNeeded(userId: string, key: string): string | null {
+		return this.gatewayRegistry.rotateSessionKeyIfNeeded(userId, key);
+	}
+
+	isGatewaySessionRotationDue(userId: string, key: string): boolean {
+		return this.gatewayRegistry.isSessionKeyDueForRotation(userId, key);
+	}
+
+	getGatewaySessionRotateAfter(userId: string, key: string): Date | null {
+		return this.gatewayRegistry.getSessionKeyRotateAfter(userId, key);
+	}
+
 	clearActiveSessionKey(userId: string): void {
 		this.gatewayRegistry.clearActiveSessionKey(userId);
+	}
+
+	revokeGatewaySession(userId: string): boolean {
+		return this.gatewayRegistry.revokeSession(userId);
 	}
 
 	getLocalGateway(userId: string): LocalGateway {
