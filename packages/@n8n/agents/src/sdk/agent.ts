@@ -579,7 +579,12 @@ export class Agent implements BuiltAgent, AgentBuilder {
 	 * No-ops when observational memory isn't configured or no observer is
 	 * available — same `'no-config'` short-circuit as `reflect()`.
 	 */
-	reflectInBackground(opts: { threadId: string; observe?: ObserveFn; compact?: CompactFn }): void {
+	reflectInBackground(opts: {
+		threadId: string;
+		resourceId?: string;
+		observe?: ObserveFn;
+		compact?: CompactFn;
+	}): void {
 		void (async () => {
 			const cycle = await this.buildCycleOpts(opts);
 			if (cycle === null) return;
@@ -597,6 +602,7 @@ export class Agent implements BuiltAgent, AgentBuilder {
 	 */
 	private async buildCycleOpts(opts: {
 		threadId: string;
+		resourceId?: string;
 		observe?: ObserveFn;
 		compact?: CompactFn;
 	}) {
@@ -615,6 +621,7 @@ export class Agent implements BuiltAgent, AgentBuilder {
 		const telemetry = runtime.getConfiguredTelemetry();
 		const { scopeKind, scopeId } = resolveObservationalScope(obsConfig, {
 			threadId: opts.threadId,
+			...(opts.resourceId !== undefined && { resourceId: opts.resourceId }),
 		});
 		return {
 			memory: memory as BuiltMemory & BuiltObservationStore,

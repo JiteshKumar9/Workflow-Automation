@@ -518,6 +518,7 @@ describe('N8nMemory', () => {
 				scopeId: 't-1',
 				lastObservedMessageId: 'm-9',
 				lastObservedSeq: 9,
+				lastObservedAt: null,
 				updatedAt: new Date('2026-05-05T00:00:00Z'),
 			});
 

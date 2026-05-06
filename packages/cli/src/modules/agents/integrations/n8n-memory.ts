@@ -15,6 +15,7 @@ import { Service } from '@n8n/di';
 import type { FindOptionsWhere } from '@n8n/typeorm';
 import { In, IsNull, LessThan, LessThanOrEqual, Like, MoreThan } from '@n8n/typeorm';
 import type { QueryDeepPartialEntity } from '@n8n/typeorm/query-builder/QueryPartialEntity';
+import { UnexpectedError } from 'n8n-workflow';
 
 import type { AgentMessageEntity } from '../entities/agent-message.entity';
 import { AgentObservationEntity } from '../entities/agent-observation.entity';
@@ -297,6 +298,61 @@ export class N8nMemory implements BuiltMemory, BuiltObservationStore {
 		);
 	}
 
+	async getMessagesForScope(
+		scopeKind: ScopeKind,
+		scopeId: string,
+		opts?: { sinceSeq?: number; sinceCreatedAt?: Date },
+	): Promise<AgentDbMessage[]> {
+		if (scopeKind === 'thread') {
+			return await this.getMessages(
+				scopeId,
+				opts?.sinceSeq !== undefined ? { sinceSeq: opts.sinceSeq } : undefined,
+			);
+		}
+
+		// Resource scope: scopeId is encoded as `${agentId}:${resourceId}` by the
+		// cli's `buildAgentResourceScopeResolver`. Decode it here so we can
+		// partition by agent (via `execution_threads`) AND user (via
+		// `agents_messages.resourceId`). The first colon separates the two —
+		// resourceIds may themselves contain colons (e.g. chat-bridge IDs like
+		// `chat:botId-userId`), so we split on the first only.
+		if (scopeKind !== 'resource') {
+			throw new UnexpectedError(
+				`getMessagesForScope: scopeKind='${scopeKind}' is not implemented yet`,
+			);
+		}
+		const colonIdx = scopeId.indexOf(':');
+		if (colonIdx === -1) {
+			throw new UnexpectedError(
+				`getMessagesForScope: resource-scope scopeId must encode '<agentId>:<resourceId>' (got '${scopeId}')`,
+			);
+		}
+		const agentId = scopeId.slice(0, colonIdx);
+		const resourceId = scopeId.slice(colonIdx + 1);
+
+		// Inner JOIN to `execution_threads` to filter by agent. `execution_threads`
+		// shares its primary key with `agents_threads` / `agents_messages.threadId`.
+		const qb = this.messageRepository
+			.createQueryBuilder('m')
+			.innerJoin('execution_threads', 'et', 'et.id = m.threadId')
+			.where('et.agentId = :agentId', { agentId })
+			.andWhere('m.resourceId = :resourceId', { resourceId });
+
+		if (opts?.sinceCreatedAt !== undefined) {
+			qb.andWhere('m.createdAt > :since', { since: opts.sinceCreatedAt });
+		}
+
+		const entities = await qb.orderBy('m.createdAt', 'ASC').addOrderBy('m.id', 'ASC').getMany();
+		return entities.map((e) => {
+			const msg = e.content as AgentMessage & { id?: string; seq?: number };
+			msg.id = e.id;
+			if (e.seq !== null && e.seq !== undefined) {
+				msg.seq = Number(e.seq);
+			}
+			return msg as AgentDbMessage;
+		});
+	}
+
 	// ── Observational memory: cursors ────────────────────────────────────
 
 	async getCursor(scopeKind: ScopeKind, scopeId: string): Promise<ObservationCursor | null> {
@@ -307,6 +363,7 @@ export class N8nMemory implements BuiltMemory, BuiltObservationStore {
 			scopeId: entity.scopeId,
 			lastObservedMessageId: entity.lastObservedMessageId,
 			lastObservedSeq: Number(entity.lastObservedSeq),
+			lastObservedAt: entity.lastObservedAt,
 			updatedAt: entity.updatedAt,
 		};
 	}
@@ -318,6 +375,7 @@ export class N8nMemory implements BuiltMemory, BuiltObservationStore {
 				scopeId: cursor.scopeId,
 				lastObservedMessageId: cursor.lastObservedMessageId,
 				lastObservedSeq: cursor.lastObservedSeq,
+				lastObservedAt: cursor.lastObservedAt,
 				updatedAt: cursor.updatedAt,
 			},
 			['scopeKind', 'scopeId'],
