@@ -14,7 +14,8 @@
     "eval:pairwise": "tsx evaluations/cli/pairwise.ts",
     "eval:pairwise:report": "tsx evaluations/cli/report.ts",
     "eval:pairwise:compare": "tsx evaluations/cli/compare-pairwise.ts",
-    "eval:subagent": "tsx evaluations/subagent/cli.ts"
+    "eval:subagent": "tsx evaluations/subagent/cli.ts",
+    "eval:computer-use": "tsx evaluations/computer-use/cli.ts"
   },
   "main": "dist/index.js",
   "module": "src/index.ts",
@@ -45,6 +46,7 @@
     "linkedom": "^0.18.9",
     "luxon": "catalog:",
     "csv-parse": "5.5.0",
+    "fast-glob": "catalog:",
     "nanoid": "catalog:",
     "p-limit": "^3.1.0",
     "pdf-parse": "^1.1.1",
