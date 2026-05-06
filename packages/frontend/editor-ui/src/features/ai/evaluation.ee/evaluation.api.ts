@@ -27,14 +27,27 @@ interface DeleteTestRunParams {
 	runId: string;
 }
 
+export type TestCaseExecutionStatus =
+	| 'new'
+	| 'running'
+	| 'evaluation_running'
+	| 'success'
+	| 'error'
+	| 'warning'
+	| 'cancelled';
+
 export interface TestCaseExecutionRecord {
 	id: string;
-	testRunId: string;
-	executionId: string;
-	status: 'running' | 'completed' | 'error';
+	// API doesn't surface the FK directly; the store stamps this on
+	// records as they're fetched so callers can filter by run.
+	testRunId?: string;
+	executionId: string | null;
+	status: TestCaseExecutionStatus;
 	createdAt: string;
 	updatedAt: string;
-	runAt: string;
+	runAt: string | null;
+	// Pre-migration runs and old fixtures may not carry a runIndex.
+	runIndex?: number | null;
 	metrics?: Record<string, number>;
 	errorCode?: string;
 	errorDetails?: Record<string, unknown>;

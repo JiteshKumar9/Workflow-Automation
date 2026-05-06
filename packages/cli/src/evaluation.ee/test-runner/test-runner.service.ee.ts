@@ -28,7 +28,7 @@ import type {
 	GenericValue,
 } from 'n8n-workflow';
 import assert from 'node:assert';
-import type { JsonObject } from 'openid-client';
+import type { JsonObject } from 'n8n-workflow';
 import pLimit from 'p-limit';
 
 import { ActiveExecutions } from '@/active-executions';
