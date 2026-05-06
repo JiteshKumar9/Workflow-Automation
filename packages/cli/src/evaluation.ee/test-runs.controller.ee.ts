@@ -56,13 +56,17 @@ export class TestRunsController {
 	}
 
 	/**
-	 * Get the test run (or just check that it exists and the user has access to it)
+	 * Get the test run (or just check that it exists and the user has access to it).
+	 *
+	 * The lookup is scoped to the route's `workflowId` so a user with access
+	 * to one workflow cannot reach another workflow's run by guessing IDs —
+	 * absent or cross-workflow runs return the same 404.
 	 */
 	private async getTestRun(testRunId: string, workflowId: string, user: User) {
 		await this.assertUserHasAccessToWorkflow(workflowId, user);
 
 		const testRun = await this.testRunRepository.findOne({
-			where: { id: testRunId },
+			where: { id: testRunId, workflow: { id: workflowId } },
 		});
 
 		if (!testRun) throw new NotFoundError('Test run not found');
@@ -130,6 +134,29 @@ export class TestRunsController {
 		await this.testRunnerService.cancelTestRun(testRunId);
 
 		res.status(202).json({ success: true });
+	}
+
+	@Post('/:workflowId/test-runs/:id/test-cases/:caseId/cancel')
+	async cancelCase(req: TestRunsRequest.CancelCase) {
+		const { caseId } = req.params;
+
+		// Confirm the run exists + access first; this also surfaces 404 for an
+		// invalid runId before we touch the case row.
+		await this.getTestRun(req.params.id, req.params.workflowId, req.user);
+
+		const cancelled = await this.testCaseExecutionRepository.cancelIfNew(req.params.id, caseId);
+		if (!cancelled) {
+			throw new ConflictError(
+				`Test case "${caseId}" cannot be cancelled — it is not in a pending state`,
+			);
+		}
+
+		this.telemetry.track('User cancelled a test case', {
+			run_id: req.params.id,
+			case_id: caseId,
+		});
+
+		return { success: true };
 	}
 
 	@Post('/:workflowId/test-runs/new')
