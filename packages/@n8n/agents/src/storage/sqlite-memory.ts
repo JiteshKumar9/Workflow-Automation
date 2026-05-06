@@ -118,6 +118,7 @@ export class SqliteMemory extends BaseMemory<SqliteMemoryConfig> implements Buil
 				scopeId TEXT NOT NULL,
 				lastObservedMessageId TEXT NOT NULL,
 				lastObservedSeq INTEGER NOT NULL,
+				lastObservedAt TEXT,
 				updatedAt TEXT NOT NULL,
 				PRIMARY KEY (scopeKind, scopeId)
 			)`,
@@ -592,12 +593,53 @@ export class SqliteMemory extends BaseMemory<SqliteMemoryConfig> implements Buil
 		});
 	}
 
+	async getMessagesForScope(
+		scopeKind: ScopeKind,
+		scopeId: string,
+		opts?: { sinceSeq?: number; sinceCreatedAt?: Date },
+	): Promise<AgentDbMessage[]> {
+		// Sqlite backend doesn't track agent ownership of threads. Thread scope
+		// reads the thread directly; cross-thread scopes return all messages
+		// across all threads filtered by `createdAt`. Production resource-scope
+		// behaviour lives on `N8nMemory` in the cli.
+		if (scopeKind === 'thread') {
+			return await this.getMessages(
+				scopeId,
+				opts?.sinceSeq !== undefined ? { sinceSeq: opts.sinceSeq } : undefined,
+			);
+		}
+		const db = await this.ensureInitialized();
+		const args: Array<string | number> = [];
+		const where: string[] = ['1 = 1'];
+		if (opts?.sinceCreatedAt !== undefined) {
+			where.push('createdAt > ?');
+			args.push(opts.sinceCreatedAt.toISOString());
+		}
+		const result = await db.execute({
+			sql: `SELECT id, threadId, role, content, createdAt, seq
+				FROM ${this.ns}messages
+				WHERE ${where.join(' AND ')}
+				ORDER BY createdAt ASC, seq ASC`,
+			args,
+		});
+		return result.rows
+			.map((row) => {
+				const msg = parseJsonSafe(row.content as string) as AgentDbMessage;
+				if (!msg) return undefined;
+				msg.id = row.id as string;
+				msg.createdAt = new Date(row.createdAt as string);
+				msg.seq = Number(row.seq);
+				return msg;
+			})
+			.filter((m): m is AgentDbMessage => m !== undefined);
+	}
+
 	// ── Observational memory: cursors ────────────────────────────────────
 
 	async getCursor(scopeKind: ScopeKind, scopeId: string): Promise<ObservationCursor | null> {
 		const db = await this.ensureInitialized();
 		const result = await db.execute({
-			sql: `SELECT scopeKind, scopeId, lastObservedMessageId, lastObservedSeq, updatedAt
+			sql: `SELECT scopeKind, scopeId, lastObservedMessageId, lastObservedSeq, lastObservedAt, updatedAt
 				FROM ${this.ns}observation_cursors
 				WHERE scopeKind = ? AND scopeId = ?`,
 			args: [scopeKind, scopeId],
@@ -609,6 +651,7 @@ export class SqliteMemory extends BaseMemory<SqliteMemoryConfig> implements Buil
 			scopeId: row.scopeId as string,
 			lastObservedMessageId: row.lastObservedMessageId as string,
 			lastObservedSeq: Number(row.lastObservedSeq),
+			lastObservedAt: row.lastObservedAt ? new Date(row.lastObservedAt as string) : null,
 			updatedAt: new Date(row.updatedAt as string),
 		};
 	}
@@ -617,17 +660,19 @@ export class SqliteMemory extends BaseMemory<SqliteMemoryConfig> implements Buil
 		const db = await this.ensureInitialized();
 		await db.execute({
 			sql: `INSERT INTO ${this.ns}observation_cursors
-				(scopeKind, scopeId, lastObservedMessageId, lastObservedSeq, updatedAt)
-				VALUES (?, ?, ?, ?, ?)
+				(scopeKind, scopeId, lastObservedMessageId, lastObservedSeq, lastObservedAt, updatedAt)
+				VALUES (?, ?, ?, ?, ?, ?)
 				ON CONFLICT(scopeKind, scopeId) DO UPDATE SET
 					lastObservedMessageId = excluded.lastObservedMessageId,
 					lastObservedSeq = excluded.lastObservedSeq,
+					lastObservedAt = excluded.lastObservedAt,
 					updatedAt = excluded.updatedAt`,
 			args: [
 				cursor.scopeKind,
 				cursor.scopeId,
 				cursor.lastObservedMessageId,
 				cursor.lastObservedSeq,
+				cursor.lastObservedAt ? cursor.lastObservedAt.toISOString() : null,
 				cursor.updatedAt.toISOString(),
 			],
 		});

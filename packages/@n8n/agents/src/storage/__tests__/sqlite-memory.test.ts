@@ -2,9 +2,9 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
-import { SqliteMemory } from '../storage/sqlite-memory';
-import type { AgentDbMessage, AgentMessage, Message } from '../types/sdk/message';
-import { OBSERVATION_SCHEMA_VERSION, type NewObservation } from '../types/sdk/observation';
+import type { AgentDbMessage, AgentMessage, Message } from '../../types/sdk/message';
+import { OBSERVATION_SCHEMA_VERSION, type NewObservation } from '../../types/sdk/observation';
+import { SqliteMemory } from '../sqlite-memory';
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -608,6 +608,7 @@ describe('SqliteMemory — observation cursors', () => {
 			scopeId: 't-1',
 			lastObservedMessageId: 'm-1',
 			lastObservedSeq: 5,
+			lastObservedAt: null,
 			updatedAt: new Date('2026-05-01T12:00:00Z'),
 		});
 		const first = await mem.getCursor('thread', 't-1');
@@ -619,6 +620,7 @@ describe('SqliteMemory — observation cursors', () => {
 			scopeId: 't-1',
 			lastObservedMessageId: 'm-9',
 			lastObservedSeq: 9,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 		const second = await mem.getCursor('thread', 't-1');
@@ -633,6 +635,7 @@ describe('SqliteMemory — observation cursors', () => {
 			scopeId: 'A',
 			lastObservedMessageId: 'm',
 			lastObservedSeq: 1,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 		expect(await mem.getCursor('thread', 'B')).toBeNull();

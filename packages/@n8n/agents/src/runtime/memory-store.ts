@@ -202,6 +202,32 @@ export class InMemoryMemory implements BuiltMemory, BuiltObservationStore {
 	}
 
 	// eslint-disable-next-line @typescript-eslint/require-await
+	async getMessagesForScope(
+		scopeKind: ScopeKind,
+		scopeId: string,
+		opts?: { sinceSeq?: number; sinceCreatedAt?: Date },
+	): Promise<AgentDbMessage[]> {
+		// In-memory backend has no notion of cross-thread joins; resource and
+		// agent scopes fall back to "messages for the thread whose id is the
+		// scopeId" which keeps tests round-trip — production cli code uses
+		// `N8nMemory` which does the real cross-thread query.
+		if (scopeKind === 'thread') {
+			return await this.getMessages(
+				scopeId,
+				opts?.sinceSeq !== undefined ? { sinceSeq: opts.sinceSeq } : undefined,
+			);
+		}
+		const all: AgentDbMessage[] = [];
+		for (const stored of this.messagesByThread.values()) {
+			for (const s of stored) {
+				if (opts?.sinceCreatedAt && s.createdAt <= opts.sinceCreatedAt) continue;
+				all.push({ ...s.message, createdAt: s.createdAt, seq: s.seq });
+			}
+		}
+		return all.sort((a, b) => a.createdAt.getTime() - b.createdAt.getTime());
+	}
+
+	// eslint-disable-next-line @typescript-eslint/require-await
 	async markObservationsCompacted(ids: string[], compactedAt: Date): Promise<void> {
 		const idSet = new Set(ids);
 		for (const bucket of this.observationsByScope.values()) {

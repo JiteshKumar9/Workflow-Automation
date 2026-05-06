@@ -1,9 +1,9 @@
-import { InMemoryMemory } from '../runtime/memory-store';
 import {
 	OBSERVATION_SCHEMA_VERSION,
 	type NewObservation,
 	type ObservationCursor,
-} from '../types/sdk/observation';
+} from '../../types/sdk/observation';
+import { InMemoryMemory } from '../memory-store';
 
 function makeRow(overrides: Partial<NewObservation> = {}): NewObservation {
 	return {
@@ -124,6 +124,7 @@ describe('InMemoryMemory — cursors', () => {
 			scopeId: 't-1',
 			lastObservedMessageId: 'm-1',
 			lastObservedSeq: 5,
+			lastObservedAt: null,
 			updatedAt: new Date(2026, 0, 1),
 		};
 		await mem.setCursor(first);
@@ -141,6 +142,7 @@ describe('InMemoryMemory — cursors', () => {
 			scopeId: 'A',
 			lastObservedMessageId: 'm-A',
 			lastObservedSeq: 1,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 		expect(await mem.getCursor('thread', 'B')).toBeNull();
