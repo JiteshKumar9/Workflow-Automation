@@ -265,7 +265,12 @@ export function useWorkflowExecutionStateStore(id: WorkflowExecutionStateId) {
 		 */
 		function setLastSuccessfulExecution(execution: IExecutionResponse | null) {
 			const previousId = lastSuccessfulExecutionId.value;
-			if (previousId && previousId !== execution?.id) {
+			if (
+				previousId &&
+				previousId !== execution?.id &&
+				previousId !== activeExecutionId.value &&
+				previousId !== displayedExecutionId.value
+			) {
 				disposeExecutionDataStore(useExecutionDataStore(createExecutionDataId(previousId)));
 			}
 			if (execution === null) {

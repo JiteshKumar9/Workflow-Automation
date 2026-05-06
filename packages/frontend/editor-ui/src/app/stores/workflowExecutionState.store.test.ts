@@ -313,6 +313,38 @@ describe('workflowExecutionState.store', () => {
 			expect(stateStore.lastSuccessfulExecutionId).toBeNull();
 			expect(stateStore.lastSuccessfulExecution).toBeNull();
 		});
+
+		it('does not dispose the previous store when it is also the active execution', () => {
+			const stateStore = useWorkflowExecutionStateStore(createWorkflowExecutionStateId('wf-1'));
+			useExecutionDataStore(createExecutionDataId('A')).setExecution(makeExecution({ id: 'A' }));
+			stateStore.setActiveExecutionId('A');
+			stateStore.setLastSuccessfulExecution(makeExecution({ id: 'A' }));
+			const pinia = getActivePinia();
+			const aStoreId = useExecutionDataStore(createExecutionDataId('A')).$id;
+
+			stateStore.setLastSuccessfulExecution(makeExecution({ id: 'B' }));
+
+			expect(pinia?.state.value[aStoreId]).toBeDefined();
+			expect(stateStore.activeExecution?.id).toBe('A');
+			expect(stateStore.lastSuccessfulExecution?.id).toBe('B');
+		});
+
+		it('does not dispose the previous store when it is also the displayed execution', () => {
+			const stateStore = useWorkflowExecutionStateStore(createWorkflowExecutionStateId('wf-1'));
+			useExecutionDataStore(createExecutionDataId('A')).setExecution(makeExecution({ id: 'A' }));
+			stateStore.setActiveExecutionId('A');
+			stateStore.setLastSuccessfulExecution(makeExecution({ id: 'A' }));
+			stateStore.setActiveExecutionId(undefined);
+			const pinia = getActivePinia();
+			const aStoreId = useExecutionDataStore(createExecutionDataId('A')).$id;
+
+			stateStore.setLastSuccessfulExecution(makeExecution({ id: 'B' }));
+
+			expect(pinia?.state.value[aStoreId]).toBeDefined();
+			expect(stateStore.displayedExecutionId).toBe('A');
+			expect(stateStore.activeExecution?.id).toBe('A');
+			expect(stateStore.lastSuccessfulExecution?.id).toBe('B');
+		});
 	});
 
 	describe('chat + trigger + flags', () => {
