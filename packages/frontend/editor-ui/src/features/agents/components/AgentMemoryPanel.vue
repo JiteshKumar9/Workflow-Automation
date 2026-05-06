@@ -125,7 +125,16 @@ function onMemoryToggle(enabled: boolean) {
 	display: flex;
 	align-items: center;
 	justify-content: space-between;
+	gap: var(--spacing--sm);
 	min-height: var(--spacing--xl);
+}
+
+.labelGroup {
+	display: flex;
+	flex-direction: column;
+	gap: var(--spacing--5xs);
+	flex: 1;
+	min-width: 0;
 }
 
 .inlineInput {

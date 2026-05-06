@@ -32,6 +32,17 @@ export interface ThreadDetail {
 	executions: ThreadExecution[];
 }
 
+/**
+ * Per-(agent, viewer) rolling summary from observational memory. The
+ * observer + compactor write this out-of-band; the editor reads it through
+ * the agent builder's Memory tab.
+ */
+export interface AgentMemoryReadResponse {
+	summary: string | null;
+	summaryUpdatedAt: string | null;
+	observationCount: number;
+}
+
 export interface ThreadsPage {
 	threads: ExecutionThread[];
 	nextCursor: string | null;
@@ -77,5 +88,17 @@ export const deleteThread = async (
 		context,
 		'DELETE',
 		`/projects/${projectId}/agents/v2/threads/${threadId}`,
+	);
+};
+
+export const getAgentMemory = async (
+	context: IRestApiContext,
+	projectId: string,
+	agentId: string,
+): Promise<AgentMemoryReadResponse> => {
+	return await makeRestApiRequest<AgentMemoryReadResponse>(
+		context,
+		'GET',
+		`/projects/${projectId}/agents/v2/${agentId}/memory`,
 	);
 };

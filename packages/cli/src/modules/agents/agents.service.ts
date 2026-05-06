@@ -972,6 +972,13 @@ export class AgentsService {
 			this.pendingUserMessages.set(agentId, message);
 		}
 
+		// Fire-and-forget the observational-memory cycle through the SDK's
+		// background-task tracker. Errors surface via `AgentEvent.Error`.
+		// No-op when observational memory isn't configured. `resourceId` is
+		// forwarded so the agent's `getScope` resolver can produce
+		// agent+user resource scope.
+		agentInstance.reflectInBackground({ threadId, resourceId });
+
 		const messageRecord = recorder.getMessageRecord();
 		void this.agentExecutionService
 			.recordMessage({
@@ -1502,6 +1509,7 @@ export class AgentsService {
 			},
 			skills: agentEntity.skills ?? {},
 			memoryFactory: this.getMemoryFactory(),
+			agentId: agentEntity.id,
 		});
 
 		await this.injectRuntimeDependencies({

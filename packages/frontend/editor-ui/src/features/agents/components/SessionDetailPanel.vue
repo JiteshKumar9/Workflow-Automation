@@ -449,6 +449,13 @@ const workflowFormOutput = computed((): { formUrl: string; message: string } | n
 	font-variant-numeric: tabular-nums;
 }
 
+.about {
+	font-size: var(--font-size--2xs);
+	color: var(--color--text--tint-1);
+	margin-top: var(--spacing--xs);
+	line-height: var(--line-height--sm);
+}
+
 .executionButton {
 	padding-top: var(--spacing--xs);
 	display: flex;
