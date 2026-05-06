@@ -2,17 +2,28 @@ import type {
 	AgentDbMessage,
 	AgentMessage,
 	BuiltMemory,
+	BuiltObservationStore,
 	MemoryDescriptor,
+	NewObservation,
+	Observation,
+	ObservationCursor,
+	ObservationLockHandle,
+	ScopeKind,
 	Thread,
 } from '@n8n/agents';
 import { Service } from '@n8n/di';
 import type { FindOptionsWhere } from '@n8n/typeorm';
-import { LessThan, Like } from '@n8n/typeorm';
+import { Equal, In, IsNull, LessThan, LessThanOrEqual, Like, MoreThan } from '@n8n/typeorm';
 import type { QueryDeepPartialEntity } from '@n8n/typeorm/query-builder/QueryPartialEntity';
+import { UnexpectedError } from 'n8n-workflow';
 
 import type { AgentMessageEntity } from '../entities/agent-message.entity';
+import { AgentObservationEntity } from '../entities/agent-observation.entity';
 import { AgentThreadEntity } from '../entities/agent-thread.entity';
 import { AgentMessageRepository } from '../repositories/agent-message.repository';
+import { AgentObservationCursorRepository } from '../repositories/agent-observation-cursor.repository';
+import { AgentObservationLockRepository } from '../repositories/agent-observation-lock.repository';
+import { AgentObservationRepository } from '../repositories/agent-observation.repository';
 import { AgentResourceRepository } from '../repositories/agent-resource.repository';
 import { AgentThreadRepository } from '../repositories/agent-thread.repository';
 
@@ -20,11 +31,14 @@ import { AgentThreadRepository } from '../repositories/agent-thread.repository';
 const WORKING_MEMORY_KEY = 'workingMemory';
 
 @Service()
-export class N8nMemory implements BuiltMemory {
+export class N8nMemory implements BuiltMemory, BuiltObservationStore {
 	constructor(
 		private readonly threadRepository: AgentThreadRepository,
 		private readonly messageRepository: AgentMessageRepository,
 		private readonly resourceRepository: AgentResourceRepository,
+		private readonly observationRepository: AgentObservationRepository,
+		private readonly observationCursorRepository: AgentObservationCursorRepository,
+		private readonly observationLockRepository: AgentObservationLockRepository,
 	) {}
 
 	// ── Thread management ────────────────────────────────────────────────
@@ -184,6 +198,174 @@ export class N8nMemory implements BuiltMemory {
 		}
 	}
 
+	// ── Observational memory: data ───────────────────────────────────────
+
+	async appendObservations(rows: NewObservation[]): Promise<Observation[]> {
+		if (rows.length === 0) return [];
+
+		const entities: AgentObservationEntity[] = rows.map((row) =>
+			this.observationRepository.create({
+				scopeKind: row.scopeKind,
+				scopeId: row.scopeId,
+				kind: row.kind,
+				payload: row.payload,
+				durationMs: row.durationMs,
+				schemaVersion: row.schemaVersion,
+				compactedAt: row.compactedAt,
+				createdAt: row.createdAt,
+			}),
+		);
+
+		const saved = await this.observationRepository.save(entities);
+		return saved.map((e) => this.toObservation(e));
+	}
+
+	async getObservations(opts: {
+		scopeKind: ScopeKind;
+		scopeId: string;
+		since?: { sinceCreatedAt: Date; sinceObservationId: string };
+		kindIs?: string;
+		limit?: number;
+		schemaVersionAtMost?: number;
+		onlyUncompacted?: boolean;
+	}): Promise<Observation[]> {
+		const baseWhere: FindOptionsWhere<AgentObservationEntity> = {
+			scopeKind: opts.scopeKind,
+			scopeId: opts.scopeId,
+			...(opts.kindIs !== undefined && { kind: opts.kindIs }),
+			...(opts.onlyUncompacted && { compactedAt: IsNull() }),
+			...(opts.schemaVersionAtMost !== undefined && {
+				schemaVersion: LessThanOrEqual(opts.schemaVersionAtMost),
+			}),
+		};
+		const where: FindOptionsWhere<AgentObservationEntity>[] = opts.since
+			? [
+					{ ...baseWhere, createdAt: MoreThan(opts.since.sinceCreatedAt) },
+					{
+						...baseWhere,
+						createdAt: Equal(opts.since.sinceCreatedAt),
+						id: MoreThan(opts.since.sinceObservationId),
+					},
+				]
+			: [baseWhere];
+		const entities = await this.observationRepository.find({
+			where,
+			order: { createdAt: 'ASC', id: 'ASC' },
+			...(opts.limit !== undefined && { take: opts.limit }),
+		});
+		return entities.map((e) => this.toObservation(e));
+	}
+
+	async getMessagesForScope(
+		scopeKind: ScopeKind,
+		scopeId: string,
+		opts?: { since?: { sinceCreatedAt: Date; sinceMessageId: string } },
+	): Promise<AgentDbMessage[]> {
+		// Thread branch only at this layer — the resource/agent branches need
+		// agent-partitioning logic that lives alongside the cli's scope encoding
+		// and is added in the cli-integration PR.
+		if (scopeKind !== 'thread') {
+			throw new UnexpectedError(
+				`getMessagesForScope: scopeKind=${scopeKind} is not implemented in this layer`,
+			);
+		}
+
+		const baseWhere: FindOptionsWhere<AgentMessageEntity> = { threadId: scopeId };
+		const where: FindOptionsWhere<AgentMessageEntity>[] = opts?.since
+			? [
+					{ ...baseWhere, createdAt: MoreThan(opts.since.sinceCreatedAt) },
+					{
+						...baseWhere,
+						createdAt: Equal(opts.since.sinceCreatedAt),
+						id: MoreThan(opts.since.sinceMessageId),
+					},
+				]
+			: [baseWhere];
+
+		const entities = await this.messageRepository.find({
+			where,
+			order: { createdAt: 'ASC', id: 'ASC' },
+		});
+		return entities.map((e) => {
+			const msg = e.content as AgentMessage & { id?: string };
+			msg.id = e.id;
+			return msg as AgentDbMessage;
+		});
+	}
+
+	async markObservationsCompacted(ids: string[], compactedAt: Date): Promise<void> {
+		if (ids.length === 0) return;
+		await this.observationRepository.update(
+			{ id: In(ids), compactedAt: IsNull() },
+			{ compactedAt },
+		);
+	}
+
+	// ── Observational memory: cursors ────────────────────────────────────
+
+	async getCursor(scopeKind: ScopeKind, scopeId: string): Promise<ObservationCursor | null> {
+		const entity = await this.observationCursorRepository.findOneBy({ scopeKind, scopeId });
+		if (!entity) return null;
+		return {
+			scopeKind: entity.scopeKind,
+			scopeId: entity.scopeId,
+			lastObservedMessageId: entity.lastObservedMessageId,
+			lastObservedAt: entity.lastObservedAt,
+			updatedAt: entity.updatedAt,
+		};
+	}
+
+	async setCursor(cursor: ObservationCursor): Promise<void> {
+		await this.observationCursorRepository.upsert(
+			{
+				scopeKind: cursor.scopeKind,
+				scopeId: cursor.scopeId,
+				lastObservedMessageId: cursor.lastObservedMessageId,
+				lastObservedAt: cursor.lastObservedAt,
+				updatedAt: cursor.updatedAt,
+			},
+			['scopeKind', 'scopeId'],
+		);
+	}
+
+	// ── Observational memory: locks ──────────────────────────────────────
+
+	async acquireObservationLock(
+		scopeKind: ScopeKind,
+		scopeId: string,
+		opts: { ttlMs: number; holderId: string },
+	): Promise<ObservationLockHandle | null> {
+		const now = new Date();
+		const heldUntil = new Date(now.getTime() + opts.ttlMs);
+		const existing = await this.observationLockRepository.findOneBy({ scopeKind, scopeId });
+
+		if (existing) {
+			const isExpired = existing.heldUntil.getTime() <= now.getTime();
+			if (existing.holderId !== opts.holderId && !isExpired) return null;
+			existing.holderId = opts.holderId;
+			existing.heldUntil = heldUntil;
+			await this.observationLockRepository.save(existing);
+		} else {
+			await this.observationLockRepository.save(
+				this.observationLockRepository.create({
+					scopeKind,
+					scopeId,
+					holderId: opts.holderId,
+					heldUntil,
+				}),
+			);
+		}
+		return { scopeKind, scopeId, holderId: opts.holderId, heldUntil };
+	}
+
+	async releaseObservationLock(handle: ObservationLockHandle): Promise<void> {
+		await this.observationLockRepository.delete({
+			scopeKind: handle.scopeKind,
+			scopeId: handle.scopeId,
+			holderId: handle.holderId,
+		});
+	}
+
 	// ── Descriptor ───────────────────────────────────────────────────────
 
 	describe(): MemoryDescriptor {
@@ -191,6 +373,20 @@ export class N8nMemory implements BuiltMemory {
 	}
 
 	// ── Helpers ──────────────────────────────────────────────────────────
+
+	private toObservation(entity: AgentObservationEntity): Observation {
+		return {
+			id: entity.id,
+			scopeKind: entity.scopeKind,
+			scopeId: entity.scopeId,
+			kind: entity.kind,
+			payload: entity.payload as Observation['payload'],
+			durationMs: entity.durationMs === null ? null : Number(entity.durationMs),
+			schemaVersion: Number(entity.schemaVersion),
+			createdAt: entity.createdAt,
+			compactedAt: entity.compactedAt,
+		};
+	}
 
 	private toThread(entity: AgentThreadEntity): Thread {
 		let metadata: Record<string, unknown> | undefined;
