@@ -69,6 +69,7 @@ describe('runObservationalCycle', () => {
 			scopeId: 't-1',
 			lastObservedMessageId: messages[messages.length - 1].id,
 			lastObservedSeq: messages[messages.length - 1].seq!,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 

@@ -2716,6 +2716,7 @@ describe('AgentRuntime — observational lazy fallback at TurnStart', () => {
 			scopeId: 't-caught',
 			lastObservedMessageId: only.id,
 			lastObservedSeq: only.seq!,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 

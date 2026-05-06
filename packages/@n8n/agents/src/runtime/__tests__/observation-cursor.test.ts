@@ -45,6 +45,7 @@ describe('getDeltaSinceCursor', () => {
 			scopeId: 't-1',
 			lastObservedMessageId: first.id,
 			lastObservedSeq: first.seq!,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 		await store.saveMessages({
@@ -72,6 +73,7 @@ describe('getDeltaSinceCursor', () => {
 			scopeId: 't-1',
 			lastObservedMessageId: only.id,
 			lastObservedSeq: only.seq!,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 
@@ -99,6 +101,7 @@ describe('getDeltaSinceCursor', () => {
 			scopeId: 't-A',
 			lastObservedMessageId: aMessages[0].id,
 			lastObservedSeq: aMessages[0].seq!,
+			lastObservedAt: null,
 			updatedAt: new Date(),
 		});
 

@@ -92,6 +92,19 @@ function defaultFormatContext(ctx: {
 	return lines.join('\n');
 }
 
+/**
+ * Apply the consumer-configured `getScope` resolver, or fall back to thread
+ * scope. Centralising this means the read path, the lazy fallback, and the
+ * `reflect`/`reflectInBackground` write paths all derive scope identically.
+ */
+export function resolveObservationalScope(
+	config: ObservationalMemoryConfig,
+	persistence: { threadId: string; resourceId?: string },
+): { scopeKind: ScopeKind; scopeId: string } {
+	if (config.getScope) return config.getScope(persistence);
+	return { scopeKind: 'thread', scopeId: persistence.threadId };
+}
+
 function renderPayload(payload: unknown): string {
 	if (typeof payload === 'string') return payload;
 	if (payload === null || payload === undefined) return '';
