@@ -39,6 +39,58 @@ export const properties: INodeProperties[] = [
 		default: {},
 		options: [
 			{
+				displayName: 'Attendees',
+				name: 'attendees',
+				type: 'fixedCollection',
+				typeOptions: {
+					multipleValues: true,
+				},
+				default: {},
+				placeholder: 'Add Attendee',
+				options: [
+					{
+						displayName: 'Attendee',
+						name: 'values',
+						values: [
+							{
+								displayName: 'Email',
+								name: 'email',
+								type: 'string',
+								placeholder: 'name@email.com',
+								required: true,
+								default: '',
+							},
+							{
+								displayName: 'Name',
+								name: 'name',
+								type: 'string',
+								default: '',
+							},
+							{
+								displayName: 'Type',
+								name: 'type',
+								type: 'options',
+								default: 'required',
+								options: [
+									{
+										name: 'Optional',
+										value: 'optional',
+									},
+									{
+										name: 'Required',
+										value: 'required',
+									},
+									{
+										name: 'Resource',
+										value: 'resource',
+									},
+								],
+							},
+						],
+					},
+				],
+			},
+			{
 				// eslint-disable-next-line n8n-nodes-base/node-param-display-name-wrong-for-dynamic-multi-options
 				displayName: 'Categories',
 				name: 'categories',
@@ -116,6 +168,14 @@ export const properties: INodeProperties[] = [
 				name: 'isOnlineMeeting',
 				type: 'boolean',
 				default: false,
+			},
+			{
+				displayName: 'Location',
+				name: 'location',
+				type: 'string',
+				default: '',
+				description:
+					'The location of the event (e.g. a meeting room name, address, or meeting link)',
 			},
 			{
 				displayName: 'Sensitivity',
@@ -249,6 +309,23 @@ export async function execute(this: IExecuteFunctions, index: number) {
 			content: additionalFields.body,
 			contentType: 'html',
 		};
+	}
+
+	if (additionalFields.location) {
+		additionalFields.location = {
+			displayName: additionalFields.location,
+		};
+	}
+
+	if (additionalFields.attendees) {
+		const attendeeEntries = (additionalFields.attendees as IDataObject).values as IDataObject[];
+		additionalFields.attendees = attendeeEntries.map((entry) => ({
+			emailAddress: {
+				address: entry.email,
+				name: entry.name || undefined,
+			},
+			type: entry.type,
+		}));
 	}
 
 	let startDateTime = this.getNodeParameter('startDateTime', index) as string;
